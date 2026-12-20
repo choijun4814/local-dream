@@ -138,6 +138,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4   # 서브모듈 불필요 (엔진은 캐시에서 가져옴)
 
+      # 저장소 맨 위에 압축파일을 올려두면 풀어서 덮어쓰고 빌드함. 없으면 그냥 넘어감.
+      #  - local-dream-full.zip    : 프로젝트 전체 (gradle, gradlew, build 설정 포함)
+      #  - local-dream-changes.zip : 바뀐 파일만
+      # 필터 버전 폴더 app/src/filter 는 항상 지움.
+      - name: 압축파일 적용
+        run: |
+          for Z in local-dream-full.zip local-dream-changes.zip; do
+            if [ -f "$Z" ]; then
+              unzip -o -q "$Z"
+              echo "$Z 적용 완료"
+            fi
+          done
+          rm -rf app/src/filter
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
