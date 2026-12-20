@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
 
 env:
-  # QNN SDK 버전: app/src/main/cpp/CMakeLists.txt 에 적힌 버전과 맞춰야 할 수 있음
-  QNN_VERSION: "2.39.0.250926"
+  # QNN SDK 버전: 기본값. 아래 다운로드 단계에서 CMakeLists.txt 에 적힌 버전을 자동으로 읽어 덮어씀
+  QNN_VERSION: "2.51.0.260929"
 
 jobs:
   build:
@@ -34,6 +34,9 @@ jobs:
 
       - name: QNN SDK 다운로드
         run: |
+          DETECTED=$(grep -oE 'SDK [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' app/src/main/cpp/CMakeLists.txt | head -1 | awk '{print $2}')
+          if [ -n "$DETECTED" ]; then QNN_VERSION="$DETECTED"; fi
+          echo "사용할 QNN 버전: $QNN_VERSION"
           mkdir -p "$HOME/qnn-zip" "$HOME/qnn"
           curl -L --fail -o "$HOME/qnn-zip/qnn.zip" \
             "https://apigwx-aws.qualcomm.com/qsc/public/v1/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QNN_VERSION}/v${QNN_VERSION}.zip"
