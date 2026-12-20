@@ -2,130 +2,164 @@ name: Build APK (debug)
 
 on:
   push:
+    branches: [main, master]
     paths-ignore:
       - "**.md"
       - "LICENSE*"
   workflow_dispatch:
-  # 5일마다 캐시(엔진 결과물, 서명키)를 한 번 열어 봐서 GitHub 가 지우지 않게 함 (7일 안 쓰면 삭제됨)
+  # 5일마다 캐시(엔진 결과물, 서명키)를 열어 봐서 GitHub 가 지우지 않게 함 (7일 안 쓰면 삭제됨)
   schedule:
     - cron: "0 3 */5 * *"
 
-# 릴리스(자동 업데이트용 APK)를 올리려면 쓰기 권한이 필요함
 permissions:
   contents: write
 
-# 새로 push 하면 아직 돌고 있는 이전 빌드는 자동 취소
-concurrency:
-  group: build-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
-
 env:
-  # QNN SDK 버전: 기본값. 다운로드 단계에서 CMakeLists.txt 에 적힌 버전을 자동으로 읽어 덮어씀
   QNN_VERSION: "2.51.0.260929"
   # 네이티브 캐시를 강제로 새로 만들고 싶으면 v1 -> v2 로 올리기
   NATIVE_CACHE_VERSION: "v1"
 
 jobs:
-  build:
+  # ─────────────────────────────────────────────────────────────
+  # 1) 엔진(C++) 빌드: 캐시가 없을 때만 오래 걸림.
+  #    이 job 은 "취소되지 않게" 따로 분리함 (중간에 취소되면 1시간 작업이 날아가므로)
+  # ─────────────────────────────────────────────────────────────
+  native:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    concurrency:
+      group: native-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      key: ${{ steps.key.outputs.key }}
     steps:
-      # 서브모듈 없이 가볍게 받기 (필요할 때만 아래에서 받음)
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: gradle
+      # dit/ 폴더는 CI 에서 쓰지 않으므로 키에서 제외 -> dit 만 고쳐도 엔진을 다시 안 만듦
+      - name: 캐시 키 계산
+        id: key
+        run: |
+          H=$(git ls-tree -r HEAD app/src/main/cpp | grep -v $'\tapp/src/main/cpp/dit/' | sha1sum | cut -c1-16)
+          echo "key=native-${NATIVE_CACHE_VERSION}-${H}" >> "$GITHUB_OUTPUT"
 
-      # C++ 폴더(서브모듈 버전 포함)가 그대로면 같은 값이 나옴 -> 캐시 키로 사용
-      - name: C++ 변경 여부 확인용 키 계산
-        run: echo "CPP_TREE=$(git rev-parse HEAD:app/src/main/cpp)" >> "$GITHUB_ENV"
-
-      - name: 네이티브 라이브러리 캐시 확인
-        id: native
+      - name: 캐시 있는지만 확인 (파일은 받지 않음)
+        id: probe
         uses: actions/cache/restore@v4
         with:
+          lookup-only: true
           path: |
             app/src/main/assets/qnnlibs
             app/src/main/jniLibs
             app/src/main/assets/licenses/qnn-*
-          key: native-${{ env.NATIVE_CACHE_VERSION }}-${{ env.CPP_TREE }}
+          key: ${{ steps.key.outputs.key }}
 
-      # ---------- 캐시가 없을 때만 실행 (처음 한 번, 또는 C++ 를 고쳤을 때) ----------
       - name: 디스크 공간 확보
-        if: steps.native.outputs.cache-hit != 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          df -h /
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
 
       - name: 서브모듈 받기
-        if: steps.native.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.cache-hit != 'true'
         run: |
-          git submodule update --init --recursive --depth 1 --jobs 4 \
-            || git submodule update --init --recursive --jobs 4
+          git submodule update --init --recursive --depth 1 --jobs 8 \
+            || git submodule update --init --recursive --jobs 8
 
       - name: 빌드 도구 설치
-        if: steps.native.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build dos2unix cmake
-          rustup target add aarch64-linux-android
+          sudo apt-get install -y --no-install-recommends ninja-build dos2unix cmake
+          # 최신 Rust(1.88+)는 tokenizers-c 코드를 오류로 처리해서 빌드가 실패함 -> 1.87.0 으로 고정
+          rustup toolchain install 1.87.0 --profile minimal --target aarch64-linux-android
+          rustup default 1.87.0
+          rustc --version
 
       - name: QNN SDK 다운로드
-        if: steps.native.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.cache-hit != 'true'
         run: |
           DETECTED=$(grep -oE 'SDK [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' app/src/main/cpp/CMakeLists.txt | head -1 | awk '{print $2}')
           if [ -n "$DETECTED" ]; then QNN_VERSION="$DETECTED"; fi
           echo "사용할 QNN 버전: $QNN_VERSION"
           mkdir -p "$HOME/qnn-zip" "$HOME/qnn"
-          curl -L --fail -o "$HOME/qnn-zip/qnn.zip" \
+          curl -L --fail --retry 3 -o "$HOME/qnn-zip/qnn.zip" \
             "https://apigwx-aws.qualcomm.com/qsc/public/v1/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QNN_VERSION}/v${QNN_VERSION}.zip"
           unzip -q "$HOME/qnn-zip/qnn.zip" -d "$HOME/qnn"
           rm -rf "$HOME/qnn-zip"
           INC=$(find "$HOME/qnn" -type d -path '*/include/QNN' | head -1)
-          if [ -z "$INC" ]; then echo "QNN SDK 폴더를 찾지 못했습니다"; ls -R "$HOME/qnn" | head -50; exit 1; fi
+          if [ -z "$INC" ]; then echo "QNN SDK 폴더를 찾지 못했습니다"; exit 1; fi
           QNN_ROOT=$(dirname "$(dirname "$INC")")
           echo "QNN_ROOT=$QNN_ROOT" >> "$GITHUB_ENV"
-          echo "QNN SDK 위치: $QNN_ROOT"
 
-      - name: SDK 경로 설정 (CMakeLists, CMakePresets)
-        if: steps.native.outputs.cache-hit != 'true'
+      - name: SDK 경로 설정
+        if: steps.probe.outputs.cache-hit != 'true'
         working-directory: app/src/main/cpp
         run: |
-          echo "NDK 위치: $ANDROID_NDK_LATEST_HOME"
           sed -i -E "s#^([[:space:]]*set\(QNN_SDK_ROOT[[:space:]]+).*#\1\"${QNN_ROOT}\")#" CMakeLists.txt
           sed -i -E "s#(\"(ANDROID_NDK_ROOT|CMAKE_ANDROID_NDK)\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")#\1${ANDROID_NDK_LATEST_HOME}\3#g" CMakePresets.json
           dos2unix SampleApp.patch || true
-          if ! grep -q "$QNN_ROOT" CMakeLists.txt; then
-            echo "QNN 경로 치환 실패: CMakeLists.txt 를 확인해야 합니다"
-            exit 1
-          fi
+          grep -q "$QNN_ROOT" CMakeLists.txt || { echo "QNN 경로 치환 실패"; exit 1; }
+
+      - name: ccache 준비 (C++ 일부만 바뀐 경우 재컴파일 시간 단축)
+        if: steps.probe.outputs.cache-hit != 'true'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: native-${{ env.NATIVE_CACHE_VERSION }}
+          max-size: 600M
 
       - name: 네이티브 라이브러리 빌드
-        if: steps.native.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.cache-hit != 'true'
         working-directory: app/src/main/cpp
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
-          chmod +x build.sh || true
-          bash ./build.sh
+          bash ./build.sh \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
-      # 네이티브 빌드가 끝나면 APK 단계가 실패해도 결과를 먼저 저장해 둠
       - name: 네이티브 라이브러리 캐시 저장
-        if: steps.native.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
             app/src/main/assets/qnnlibs
             app/src/main/jniLibs
             app/src/main/assets/licenses/qnn-*
-          key: native-${{ env.NATIVE_CACHE_VERSION }}-${{ env.CPP_TREE }}
+          key: ${{ steps.key.outputs.key }}
 
-      # ---------- 항상 실행 (앱 코드만 빌드) ----------
-      # 이 소스는 debug 빌드도 release 서명 설정을 쓰는데 keystore.jks 가 없어서
-      # 그대로면 서명 단계에서 실패함 -> 임시 서명키를 만들어 캐시에 보관(매번 같은 키 사용)
+  # ─────────────────────────────────────────────────────────────
+  # 2) APK 빌드: 앱 코드만. 새 push 가 오면 이전 것은 취소해도 안전함
+  # ─────────────────────────────────────────────────────────────
+  apk:
+    if: github.event_name != 'schedule'
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      group: apk-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4   # 서브모듈 불필요 (엔진은 캐시에서 가져옴)
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Gradle 의존성 + 빌드 캐시를 알아서 관리 (기본 브랜치에서만 저장)
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
+          add-job-summary: never
+
+      - name: 엔진 캐시 가져오기
+        uses: actions/cache/restore@v4
+        with:
+          fail-on-cache-miss: true
+          path: |
+            app/src/main/assets/qnnlibs
+            app/src/main/jniLibs
+            app/src/main/assets/licenses/qnn-*
+          key: ${{ needs.native.outputs.key }}
+
+      # 서명키: GitHub Secret(CI_KEYSTORE_BASE64)이 있으면 그걸 쓰고, 없으면 캐시에 보관한 임시키 사용
       - name: 서명키 캐시 확인
         uses: actions/cache@v4
         with:
@@ -133,23 +167,26 @@ jobs:
           key: ci-debug-keystore-v1
 
       - name: 서명키 준비
+        env:
+          KS_B64: ${{ secrets.CI_KEYSTORE_BASE64 }}
         run: |
           mkdir -p "$HOME/ci-keystore"
-          if [ ! -f "$HOME/ci-keystore/debug.jks" ]; then
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$HOME/ci-keystore/debug.jks"
+          elif [ ! -f "$HOME/ci-keystore/debug.jks" ]; then
             keytool -genkeypair -keystore "$HOME/ci-keystore/debug.jks" \
               -storepass android -keypass android -alias key \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=LocalDream Debug"
           fi
 
-      # 빌드 번호가 커질수록 버전도 커져서, 앱이 "새 버전이다" 라고 판단할 수 있음
       - name: 버전 번호 계산
         run: echo "CI_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
 
       - name: APK 빌드 (디버그)
         run: |
           chmod +x gradlew
-          ./gradlew assembleBasicDebug --no-daemon --parallel --build-cache --stacktrace \
+          ./gradlew assembleBasicDebug --parallel --build-cache --stacktrace \
             -PCI_VERSION_CODE="$CI_VERSION_CODE" \
             -PUPDATE_REPO="${{ github.repository }}" \
             -PRELEASE_STORE_FILE="$HOME/ci-keystore/debug.jks" \
@@ -161,11 +198,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LocalDream-debug-apk
-          path: app/build/outputs/apk/**/*.apk
+          path: app/build/outputs/apk/basic/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+          compression-level: 0     # APK 는 이미 압축돼 있어 다시 압축하면 시간만 낭비
 
-      # 앱이 새 버전을 찾아서 스스로 설치할 수 있게, 최신 APK 를 릴리스로 올림
       - name: 릴리스 올리기 (앱 자동 업데이트용)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -177,7 +214,6 @@ jobs:
             --title "빌드 ${CI_VERSION_CODE}" \
             --notes "자동 빌드 (커밋 ${GITHUB_SHA::7})" \
             --latest
-          # 오래된 릴리스는 정리: 최근 5개만 남김
           gh release list --limit 100 --json tagName --jq '.[].tagName' | tail -n +6 | while read -r tag; do
             gh release delete "$tag" --cleanup-tag -y || true
           done
@@ -187,8 +223,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: C++ 변경 여부 확인용 키 계산
-        run: echo "CPP_TREE=$(git rev-parse HEAD:app/src/main/cpp)" >> "$GITHUB_ENV"
+      - name: 캐시 키 계산
+        run: |
+          H=$(git ls-tree -r HEAD app/src/main/cpp | grep -v $'\tapp/src/main/cpp/dit/' | sha1sum | cut -c1-16)
+          echo "NATIVE_KEY=native-${NATIVE_CACHE_VERSION}-${H}" >> "$GITHUB_ENV"
       - name: 엔진 캐시 열어보기
         uses: actions/cache/restore@v4
         with:
@@ -196,7 +234,7 @@ jobs:
             app/src/main/assets/qnnlibs
             app/src/main/jniLibs
             app/src/main/assets/licenses/qnn-*
-          key: native-${{ env.NATIVE_CACHE_VERSION }}-${{ env.CPP_TREE }}
+          key: ${{ env.NATIVE_KEY }}
       - name: 서명키 캐시 열어보기
         uses: actions/cache/restore@v4
         with:
